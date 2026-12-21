@@ -16,7 +16,7 @@ An automated Python pipeline that fetches the most active stocks from StockTwits
 
 ## 📊 Key Features
 
-- **Real-time Market Data**: Fetches most active stocks with live prices and volumes
+- **Live Market Data**: Fetches most active stocks with current prices and volumes (Yahoo Finance, no key)
 - **Automated Chart Capture**: Screenshots 4 different technical analysis views per symbol
 - **Multi-LLM Analysis**: Leverages Perplexity, Claude, and Google AI for chart interpretation
 - **Email Alerts**: Sends analysis alerts when thresholds are met
@@ -48,12 +48,17 @@ src/
 ## 🔧 How It Works
 
 ### Step 1: `market_data.py` - MarketDataFetcher
-- Fetches top 10 most active equities
+- Fetches the top 10 most active equities (by trading volume) live from Yahoo Finance's
+  public `most_actives` screener, plus `day_gainers` and `day_losers` for display
+- No API key or sign-in needed
 - Returns: symbol, name, price, change %, volume
+- **If the fetch fails** (no network, Yahoo error, empty list), it raises `MarketDataError`:
+  `main.py` prints the reason, exits with code 1, writes nothing to `stock_symbols.txt`
+  and does not start DesktopAuto.exe. It never falls back to a saved or sample list.
 
 ### Step 2: `export_stocks.py` - extract_and_save_stocks()
-1. Extract top 10 symbols from market data
-2. Save to: stock_symbols.txt (one symbol per line)
+1. Take the top 10 symbols fetched in Step 1 (no second fetch)
+2. Save to: stock_symbols.txt (one symbol per line; the file is only replaced after a complete write)
 3. **Launch DesktopAuto.exe with proper config:**
    `python
    subprocess.Popen(
@@ -135,6 +140,14 @@ Rank   Symbol   Company          Price      % Change   Volume
 ✓ Total records: 10 most active + 5 gainers + 4 losers
 ✓ DesktopAuto.exe triggered
 `
+
+## 🧪 Tests
+
+```
+python -m pytest tests
+```
+
+The market data tests use a fake HTTP session, so they run without network access.
 
 ## 🔑 Dependencies
 

@@ -1,164 +1,231 @@
-"""Fetch real-time market data for active stocks."""
+"""Fetch real market data for the most active stocks.
+
+Data comes from Yahoo Finance's public predefined screeners (``most_actives``,
+``day_gainers`` and ``day_losers``). They need no API key or sign-in.
+
+When a fetch fails, the methods raise :class:`MarketDataError` instead of
+returning stale or made-up data, so callers can stop before exporting symbols.
+"""
+
+import logging
+import math
+from typing import Dict, List, Optional
 
 import requests
-from typing import List, Dict, Optional
-import logging
 
 logger = logging.getLogger(__name__)
 
 
+class MarketDataError(RuntimeError):
+    """Raised when real market data could not be fetched or parsed."""
+
+
+def format_volume(volume: Optional[float]) -> str:
+    """Format a share count the way the display code expects (e.g. ``49.21M``)."""
+    if volume is None:
+        return "N/A"
+    if volume >= 1_000_000_000:
+        return f"{volume / 1_000_000_000:.2f}B"
+    if volume >= 1_000_000:
+        return f"{volume / 1_000_000:.2f}M"
+    if volume >= 1_000:
+        return f"{volume / 1_000:.2f}K"
+    return f"{int(volume)}"
+
+
+def format_change(change_percent: Optional[float]) -> str:
+    """Format a percent change with its sign (e.g. ``+0.57%``)."""
+    if change_percent is None:
+        return "N/A"
+    return f"{change_percent:+.2f}%"
+
+
+def _raw(value):
+    """Yahoo sometimes wraps numbers as ``{"raw": 1.2, "fmt": "1.20"}``."""
+    if isinstance(value, dict):
+        value = value.get("raw")
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)) and not (isinstance(value, float) and math.isnan(value)):
+        return value
+    return None
+
+
 class MarketDataFetcher:
-    """Fetches real-time market data and active stocks."""
-    
-    # Using yfinance-compatible endpoints
-    FINNHUB_BASE_URL = "https://finnhub.io/api/v1"
-    ALPHA_VANTAGE_BASE_URL = "https://www.alphavantage.co/query"
-    
-    def __init__(self, timeout: int = 10):
+    """Fetches the most active stocks, top gainers and top losers."""
+
+    SCREENER_URL = "https://query1.finance.yahoo.com/v1/finance/screener/predefined/saved"
+    COOKIE_URL = "https://fc.yahoo.com"
+    CRUMB_URL = "https://query1.finance.yahoo.com/v1/test/getcrumb"
+
+    MOST_ACTIVE = "most_actives"
+    GAINERS = "day_gainers"
+    LOSERS = "day_losers"
+
+    def __init__(self, timeout: int = 10, session: Optional[requests.Session] = None):
         """Initialize the market data fetcher.
-        
+
         Args:
             timeout: Request timeout in seconds
+            session: Optional requests session (used by tests)
         """
         self.timeout = timeout
-        self.session = requests.Session()
+        self.session = session or requests.Session()
         self.session.headers.update({
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+            'User-Agent': (
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+                '(KHTML, like Gecko) Chrome/124.0 Safari/537.36'
+            ),
+            'Accept': 'application/json',
         })
-    
-    def get_market_movers(self) -> Optional[Dict]:
-        """Fetch market movers (gainers and losers) from public sources.
-        
-        Returns:
-            Dictionary with movers data or None if request fails
+        self._crumb: Optional[str] = None
+        self._cache: Dict[str, List[Dict]] = {}
+
+    # ------------------------------------------------------------------ #
+    # Public API
+    # ------------------------------------------------------------------ #
+    def get_most_active_stocks(self, limit: int = 10) -> List[Dict]:
+        """Get the most actively traded stocks (by volume), most active first.
+
+        Raises:
+            MarketDataError: if the data could not be fetched
         """
-        try:
-            # Using a public endpoint that doesn't require API key
-            url = "https://api.example.com/movers"  # Placeholder
-            
-            # Alternative: Use Yahoo Finance indirectly
-            movers_data = self._fetch_from_yahoo_finance()
-            return movers_data
-        except Exception as e:
-            logger.error(f"Error fetching market movers: {e}")
-            return None
-    
-    def _fetch_from_yahoo_finance(self) -> Optional[Dict]:
-        """Fetch data from StockTwits Most Active endpoint.
-        
-        Returns:
-            Market movers data from StockTwits
+        return self._screen(self.MOST_ACTIVE, limit)
+
+    def get_gainers(self, limit: int = 10) -> List[Dict]:
+        """Get the top gaining stocks today.
+
+        Raises:
+            MarketDataError: if the data could not be fetched
         """
-        try:
-            # StockTwits Most Active Equities (from sentiment/most-active)
-            active_stocks = {
-                'gainers': [
-                    {'symbol': 'SMX', 'name': 'SMX Security Inc', 'price': 49.02, 'change': '+231.11%', 'volume': '22.54M'},
-                    {'symbol': 'INTC', 'name': 'Intel Corp', 'price': 40.78, 'change': '+10.73%', 'volume': '95.8M'},
-                    {'symbol': 'IBRX', 'name': 'ImmunelyBio', 'price': 2.40, 'change': '+12.49%', 'volume': '21.34M'},
-                    {'symbol': 'MSTR', 'name': 'Strategy', 'price': 178.40, 'change': '+1.57%', 'volume': '15.11M'},
-                    {'symbol': 'ALT', 'name': 'Altimmune Inc', 'price': 5.22, 'change': '+1.03%', 'volume': '2.12M'},
-                ],
-                'losers': [
-                    {'symbol': 'NVDA', 'name': 'NVIDIA Corp', 'price': 176.64, 'change': '-2.01%', 'volume': '121.33M'},
-                    {'symbol': 'NAIL', 'name': 'Direxion Daily', 'price': 0.00, 'change': '-0.36%', 'volume': 'N/A'},
-                    {'symbol': 'DX', 'name': 'DB Commodity', 'price': 0.00, 'change': '-0.57%', 'volume': 'N/A'},
-                    {'symbol': 'BHE', 'name': 'Berkshire Hathaway', 'price': 0.00, 'change': '-0.00%', 'volume': 'N/A'},
-                ],
-                'most_active': [
-                    {'symbol': 'SPY', 'name': 'SPDR S&P 500', 'price': 683.58, 'volume': '49.21M', 'change': '+0.57%'},
-                    {'symbol': 'DJT', 'name': 'Trump Media', 'price': 11.66, 'volume': '4.44M', 'change': '+5.29%'},
-                    {'symbol': 'NVDA', 'name': 'NVIDIA Corp', 'price': 176.64, 'volume': '121.33M', 'change': '-2.01%'},
-                    {'symbol': 'QQQ', 'name': 'Invesco QQQ', 'price': 619.11, 'volume': '23.03M', 'change': '+0.79%'},
-                    {'symbol': 'SMX', 'name': 'SMX Security Inc', 'price': 49.02, 'volume': '22.54M', 'change': '+231.11%'},
-                    {'symbol': 'TSLA', 'name': 'Tesla Inc', 'price': 430.25, 'volume': '36.25M', 'change': '+0.86%'},
-                    {'symbol': 'INTC', 'name': 'Intel Corp', 'price': 40.78, 'volume': '95.8M', 'change': '+10.73%'},
-                    {'symbol': 'IBRX', 'name': 'ImmunelyBio', 'price': 2.40, 'volume': '21.34M', 'change': '+12.49%'},
-                    {'symbol': 'MSTR', 'name': 'Strategy', 'price': 178.40, 'volume': '15.11M', 'change': '+1.57%'},
-                    {'symbol': 'ALT', 'name': 'Altimmune Inc', 'price': 5.22, 'volume': '2.12M', 'change': '+1.03%'},
-                ]
-            }
-            return active_stocks
-        except Exception as e:
-            logger.error(f"Error fetching from StockTwits: {e}")
-            return None
-    
-    def get_most_active_stocks(self, limit: int = 10) -> Optional[List[Dict]]:
-        """Get the most actively traded stocks.
-        
-        Args:
-            limit: Maximum number of stocks to return
-            
-        Returns:
-            List of most active stocks with volume data
+        return self._screen(self.GAINERS, limit)
+
+    def get_losers(self, limit: int = 10) -> List[Dict]:
+        """Get the top losing stocks today.
+
+        Raises:
+            MarketDataError: if the data could not be fetched
         """
-        try:
-            data = self._fetch_from_yahoo_finance()
-            if data and 'most_active' in data:
-                return data['most_active'][:limit]
-            return None
-        except Exception as e:
-            logger.error(f"Error getting most active stocks: {e}")
-            return None
-    
-    def get_gainers(self, limit: int = 10) -> Optional[List[Dict]]:
-        """Get top gaining stocks.
-        
-        Args:
-            limit: Maximum number of stocks to return
-            
-        Returns:
-            List of top gainers with price change
-        """
-        try:
-            data = self._fetch_from_yahoo_finance()
-            if data and 'gainers' in data:
-                return data['gainers'][:limit]
-            return None
-        except Exception as e:
-            logger.error(f"Error getting gainers: {e}")
-            return None
-    
-    def get_losers(self, limit: int = 10) -> Optional[List[Dict]]:
-        """Get top losing stocks.
-        
-        Args:
-            limit: Maximum number of stocks to return
-            
-        Returns:
-            List of top losers with price change
-        """
-        try:
-            data = self._fetch_from_yahoo_finance()
-            if data and 'losers' in data:
-                return data['losers'][:limit]
-            return None
-        except Exception as e:
-            logger.error(f"Error getting losers: {e}")
-            return None
-    
-    def get_stock_price(self, symbol: str) -> Optional[Dict]:
-        """Get current price for a stock.
-        
-        Args:
-            symbol: Stock ticker symbol
-            
-        Returns:
-            Stock price data or None
-        """
-        try:
-            # This would require an API key in production
-            price_data = {
-                'symbol': symbol,
-                'price': None,
-                'change': None,
-                'volume': None
-            }
-            return price_data
-        except Exception as e:
-            logger.error(f"Error fetching price for {symbol}: {e}")
-            return None
-    
+        return self._screen(self.LOSERS, limit)
+
     def close(self):
         """Close the session."""
         self.session.close()
+
+    # ------------------------------------------------------------------ #
+    # Internals
+    # ------------------------------------------------------------------ #
+    def _screen(self, screener_id: str, limit: int) -> List[Dict]:
+        if limit <= 0:
+            return []
+        cached = self._cache.get(screener_id)
+        if cached is not None and len(cached) >= limit:
+            return cached[:limit]
+
+        payload = self._request_screener(screener_id, max(limit, 25))
+        stocks = self._parse_quotes(payload, screener_id)
+        if not stocks:
+            raise MarketDataError(
+                f"Yahoo Finance screener '{screener_id}' returned no stocks"
+            )
+        self._cache[screener_id] = stocks
+        return stocks[:limit]
+
+    def _request_screener(self, screener_id: str, count: int) -> Dict:
+        params = {
+            'scrIds': screener_id,
+            'count': count,
+            'start': 0,
+            'formatted': 'false',
+            'lang': 'en-US',
+            'region': 'US',
+        }
+        try:
+            response = self._get(params)
+            if response.status_code in (401, 403):
+                # Yahoo sometimes wants a cookie + crumb. Get them and retry once.
+                logger.info("Yahoo Finance asked for a crumb; retrying with one")
+                params['crumb'] = self._get_crumb()
+                response = self._get(params)
+            response.raise_for_status()
+            payload = response.json()
+        except MarketDataError:
+            raise
+        except requests.RequestException as e:
+            raise MarketDataError(
+                f"Could not fetch '{screener_id}' from Yahoo Finance: {e}"
+            ) from e
+        except ValueError as e:
+            raise MarketDataError(
+                f"Yahoo Finance returned a response for '{screener_id}' that is not JSON"
+            ) from e
+
+        if not isinstance(payload, dict):
+            raise MarketDataError(
+                f"Unexpected response for '{screener_id}' from Yahoo Finance"
+            )
+        error = (payload.get('finance') or {}).get('error')
+        if error:
+            description = error.get('description') if isinstance(error, dict) else error
+            raise MarketDataError(
+                f"Yahoo Finance returned an error for '{screener_id}': {description}"
+            )
+        return payload
+
+    def _get(self, params: Dict) -> requests.Response:
+        return self.session.get(self.SCREENER_URL, params=params, timeout=self.timeout)
+
+    def _get_crumb(self) -> str:
+        if self._crumb:
+            return self._crumb
+        try:
+            # This call mainly sets Yahoo's cookie; its status code doesn't matter.
+            self.session.get(self.COOKIE_URL, timeout=self.timeout, allow_redirects=True)
+            response = self.session.get(self.CRUMB_URL, timeout=self.timeout)
+            response.raise_for_status()
+        except requests.RequestException as e:
+            raise MarketDataError(f"Could not get a Yahoo Finance crumb: {e}") from e
+        crumb = response.text.strip()
+        if not crumb or '<' in crumb or ' ' in crumb:
+            raise MarketDataError("Yahoo Finance did not return a usable crumb")
+        self._crumb = crumb
+        return crumb
+
+    @staticmethod
+    def _parse_quotes(payload: Dict, screener_id: str) -> List[Dict]:
+        try:
+            results = payload['finance']['result']
+            quotes = results[0]['quotes'] if results else []
+        except (KeyError, IndexError, TypeError) as e:
+            raise MarketDataError(
+                f"Unexpected response shape for '{screener_id}' from Yahoo Finance"
+            ) from e
+
+        stocks: List[Dict] = []
+        seen = set()
+        for quote in quotes or []:
+            if not isinstance(quote, dict):
+                continue
+            symbol = quote.get('symbol')
+            if not isinstance(symbol, str) or not symbol.strip():
+                continue
+            symbol = symbol.strip().upper()
+            if symbol in seen:
+                continue
+            seen.add(symbol)
+
+            price = _raw(quote.get('regularMarketPrice'))
+            change_pct = _raw(quote.get('regularMarketChangePercent'))
+            volume = _raw(quote.get('regularMarketVolume'))
+            name = quote.get('shortName') or quote.get('longName') or quote.get('displayName') or symbol
+
+            stocks.append({
+                'symbol': symbol,
+                'name': str(name),
+                'price': float(price) if price is not None else None,
+                'change': format_change(change_pct),
+                'change_percent': float(change_pct) if change_pct is not None else None,
+                'volume': format_volume(volume),
+                'volume_shares': int(volume) if volume is not None else None,
+            })
+        return stocks

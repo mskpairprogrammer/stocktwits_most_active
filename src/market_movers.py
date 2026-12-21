@@ -2,7 +2,7 @@
 
 import sys
 import logging
-from market_data import MarketDataFetcher
+from market_data import MarketDataFetcher, MarketDataError
 
 logging.basicConfig(
     level=logging.INFO,
@@ -31,7 +31,7 @@ def display_market_movers():
             for idx, stock in enumerate(active_stocks, 1):
                 symbol = stock.get('symbol', 'N/A')
                 name = stock.get('name', 'N/A')
-                price = stock.get('price', 0)
+                price = stock.get('price') if stock.get('price') is not None else 'N/A'
                 change = stock.get('change', 'N/A')
                 volume = stock.get('volume', 'N/A')
                 
@@ -52,7 +52,7 @@ def display_market_movers():
             for idx, stock in enumerate(gainers, 1):
                 symbol = stock.get('symbol', 'N/A')
                 name = stock.get('name', 'N/A')
-                price = stock.get('price', 0)
+                price = stock.get('price') if stock.get('price') is not None else 'N/A'
                 change = stock.get('change', 'N/A')
                 volume = stock.get('volume', 'N/A')
                 
@@ -72,7 +72,7 @@ def display_market_movers():
             for idx, stock in enumerate(losers, 1):
                 symbol = stock.get('symbol', 'N/A')
                 name = stock.get('name', 'N/A')
-                price = stock.get('price', 0)
+                price = stock.get('price') if stock.get('price') is not None else 'N/A'
                 change = stock.get('change', 'N/A')
                 volume = stock.get('volume', 'N/A')
                 
@@ -98,7 +98,7 @@ def display_market_movers():
                     except:
                         pass
                 
-                price = stock.get('price', 0)
+                price = stock.get('price') if stock.get('price') is not None else 'N/A'
                 if isinstance(price, (int, float)) and price > 0:
                     total_price += price
                     count += 1
@@ -116,16 +116,21 @@ def display_market_movers():
         print("\n" + "=" * 100)
         print("✓ StockTwits Market Data Display Complete")
         print("=" * 100)
-        print("\nSource: StockTwits Sentiment/Most-Active Dashboard")
-        print("URL: https://stocktwits.com/sentiment/most-active")
+        print("\nSource: Yahoo Finance screeners (most active, day gainers, day losers)")
         print("=" * 100)
-        
+        return True
+
+    except MarketDataError as e:
+        logger.error(f"Market data fetch failed: {e}")
+        print(f"✗ Could not fetch real market data: {e}")
+        return False
     except Exception as e:
         logger.error(f"Error displaying market movers: {e}")
         print(f"Error: {e}")
+        return False
     finally:
         fetcher.close()
 
 
 if __name__ == "__main__":
-    display_market_movers()
+    sys.exit(0 if display_market_movers() else 1)

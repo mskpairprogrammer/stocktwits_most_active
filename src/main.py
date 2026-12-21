@@ -2,7 +2,7 @@
 
 import sys
 import logging
-from market_data import MarketDataFetcher
+from market_data import MarketDataFetcher, MarketDataError
 from export_stocks import extract_and_save_stocks
 
 # Configure logging
@@ -37,69 +37,88 @@ SAMPLE_POSTS = [
 ]
 
 
-# Phase 3 & 4 logic only - Market Data & Automation
-def main():
+OUTPUT_PATH = r"C:\Users\senth\OneDrive\Documents\data\screenshots\stock_symbols.txt"
+
+
+def _fetch_optional(fetch, label: str):
+    """Gainers and losers are display-only, so a failure there is a warning."""
+    try:
+        return fetch(limit=5)
+    except MarketDataError as e:
+        logger.warning(f"Could not fetch {label}: {e}")
+        print(f"! {label.capitalize()} unavailable: {e}")
+        return []
+
+
+def _fmt_price(price) -> str:
+    return f"${price:.2f}" if isinstance(price, (int, float)) else "N/A"
+
+
+# Step 1 & 2 - Market Data & Automation
+def main(output_path: str = OUTPUT_PATH) -> bool:
     """Main application flow: Fetch market data and export symbols."""
     print("=" * 80)
     print("StockTwits Most Active Equities Analyzer")
     print("=" * 80)
-    
+
     fetcher = MarketDataFetcher()
-    
+
     try:
         # Step 1: Fetch Most Active Equities
         print("\n[Step 1] Fetching Most Active Equities...")
         print("-" * 80)
-        
-        active_stocks = fetcher.get_most_active_stocks(limit=10)
-        gainers = fetcher.get_gainers(limit=5)
-        losers = fetcher.get_losers(limit=5)
-        
-        if not active_stocks:
-            print("✗ No active stocks found")
+
+        try:
+            active_stocks = fetcher.get_most_active_stocks(limit=10)
+        except MarketDataError as e:
+            logger.error(f"Most active fetch failed: {e}")
+            print("✗ Could not fetch the most active stocks. Nothing exported, DesktopAuto.exe not started.")
+            print(f"  Reason: {e}")
             return False
-        
+
+        gainers = _fetch_optional(fetcher.get_gainers, "top gainers")
+        losers = _fetch_optional(fetcher.get_losers, "top losers")
+
         print(f"✓ Found {len(active_stocks)} most active equities")
-        print(f"✓ Top Gainer: {gainers[0]['symbol']} ({gainers[0]['change']})" if gainers else "")
-        print(f"✓ Top Loser: {losers[0]['symbol']} ({losers[0]['change']})" if losers else "")
-        
+        if gainers:
+            print(f"✓ Top Gainer: {gainers[0]['symbol']} ({gainers[0]['change']})")
+        if losers:
+            print(f"✓ Top Loser: {losers[0]['symbol']} ({losers[0]['change']})")
+
         # Display the data
-        print("\n[Most Active Equities - Top 10]")
+        print(f"\n[Most Active Equities - Top {len(active_stocks)}]")
         print("-" * 80)
         print(f"{'Rank':<6} {'Symbol':<8} {'Company':<25} {'Price':<12} {'% Change':<12} {'Volume':<15}")
         print("-" * 80)
-        
+
         for idx, stock in enumerate(active_stocks, 1):
             symbol = stock.get('symbol', 'N/A')
-            name = stock.get('name', 'N/A')
-            price = stock.get('price', 0)
+            name = str(stock.get('name', 'N/A'))[:24]
+            price = _fmt_price(stock.get('price'))
             change = stock.get('change', 'N/A')
             volume = stock.get('volume', 'N/A')
-            
-            if isinstance(price, (int, float)):
-                print(f"{idx:<6} {symbol:<8} {name:<25} ${price:<11.2f} {change:<12} {volume:<15}")
-        
-        # Step 2: Export & Automation
+            print(f"{idx:<6} {symbol:<8} {name:<25} {price:<12} {change:<12} {volume:<15}")
+
+        # Step 2: Export & Automation (reuses the list fetched above)
         print("\n[Step 2] Export Symbols & Trigger Automation...")
         print("-" * 80)
-        
-        output_path = r"C:\Users\senth\OneDrive\Documents\data\screenshots\stock_symbols.txt"
-        success = extract_and_save_stocks(output_path)
-        
+
+        success = extract_and_save_stocks(output_path, active_stocks=active_stocks)
+
         if success:
             print("\n✓ Workflow Complete!")
             print("  - Symbols exported to file")
             print("  - DesktopAuto.exe triggered for chart analysis")
-        
+
         print("\n" + "=" * 80)
-        
-        fetcher.close()
         return success
-        
+
     except Exception as e:
         logger.error(f"Error: {e}", exc_info=True)
         print(f"✗ Error: {e}")
         return False
+    finally:
+        fetcher.close()
 
 
 if __name__ == "__main__":
